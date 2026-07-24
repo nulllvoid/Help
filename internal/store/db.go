@@ -4,9 +4,14 @@ package store
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrNotFound is returned by store methods when a lookup or conditional
+// update matches no row (e.g. dispatching a batch that isn't funded).
+var ErrNotFound = errors.New("not found")
 
 type Store struct {
 	Pool *pgxpool.Pool

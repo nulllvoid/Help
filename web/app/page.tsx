@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { openRazorpayCheckout } from "@/lib/razorpay";
 
 type Batch = {
   id: string;
@@ -10,11 +11,21 @@ type Batch = {
   created_at: string;
 };
 
+type CreateOrderResponse = {
+  order_id: string;
+  amount: number;
+  currency: string;
+  key_id: string;
+  batch_id: string;
+};
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8081";
 
 export default function Home() {
   const [batches, setBatches] = useState<Batch[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fundingBatchId, setFundingBatchId] = useState<string | null>(null);
+  const [thankYouBatchId, setThankYouBatchId] = useState<string | null>(null);
 
   useEffect(() => {
     fetch(`${API_URL}/api/batches/open`)
@@ -26,18 +37,37 @@ export default function Home() {
       .catch((err) => setError(err.message));
   }, []);
 
-  function handleFund(batch: Batch) {
-    // Payment gateway integration is not wired up in this MVP: creating a
-    // real Razorpay order requires a server-side endpoint holding the
-    // secret key, plus the checkout.js script keyed to `NEXT_PUBLIC_RAZORPAY_KEY_ID`.
-    // See internal/payments/razorpay.go for the webhook side that would
-    // mark this batch funded once that checkout completes.
-    alert(
-      `Funding for batch ${batch.id} is not yet wired up.\n\n` +
-        "Next step: add a POST /api/payments/razorpay/order endpoint that creates " +
-        "a Razorpay order for this batch's total, then open Razorpay Checkout here " +
-        "with the returned order_id."
-    );
+  async function handleFund(batch: Batch) {
+    setFundingBatchId(batch.id);
+    try {
+      const res = await fetch(`${API_URL}/api/payments/order`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batch_id: batch.id }),
+      });
+      if (!res.ok) {
+        throw new Error(
+          res.status === 502
+            ? "Payments aren't configured on the server yet."
+            : `Could not start payment (${res.status})`
+        );
+      }
+      const order: CreateOrderResponse = await res.json();
+
+      await openRazorpayCheckout({
+        keyId: order.key_id,
+        orderId: order.order_id,
+        amount: order.amount,
+        currency: order.currency,
+        description: `Batch ${batch.id.slice(0, 8)} · ₹${batch.total_cost_inr}`,
+        onSuccess: () => setThankYouBatchId(batch.id),
+        onDismiss: () => setFundingBatchId(null),
+      });
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Something went wrong starting the payment.");
+    } finally {
+      setFundingBatchId(null);
+    }
   }
 
   return (
@@ -61,9 +91,18 @@ export default function Home() {
             <div className="batch-meta">
               ₹{batch.total_cost_inr} · {batch.funding_status}
             </div>
+            {thankYouBatchId === batch.id && (
+              <div className="batch-meta">
+                Payment received — this batch will show as funded shortly.
+              </div>
+            )}
           </div>
-          <button className="fund-button" onClick={() => handleFund(batch)}>
-            Fund this batch
+          <button
+            className="fund-button"
+            disabled={fundingBatchId === batch.id}
+            onClick={() => handleFund(batch)}
+          >
+            {fundingBatchId === batch.id ? "Opening…" : "Fund this batch"}
           </button>
         </div>
       ))}

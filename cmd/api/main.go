@@ -1,12 +1,14 @@
 // Command api serves the Phase 3 supporter dashboard API and the Phase 4
-// admin tools: listing open batches, receiving the Razorpay funding
-// webhook, and broadcasting dispatch notifications once an organizer
-// places the real order through their own Swiggy/Zomato app.
+// admin tools: listing open batches, creating Razorpay orders, receiving
+// the Razorpay funding webhook, admin login, and broadcasting dispatch
+// notifications once an organizer places the real order through their own
+// Swiggy/Zomato app.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -14,7 +16,9 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/nulllvoid/help/internal/auth"
 	"github.com/nulllvoid/help/internal/config"
 	"github.com/nulllvoid/help/internal/hashutil"
 	"github.com/nulllvoid/help/internal/payments"
@@ -22,11 +26,18 @@ import (
 	"github.com/nulllvoid/help/internal/whatsapp"
 )
 
+const adminTokenTTL = 12 * time.Hour
+
 type server struct {
-	cfg *config.Config
-	db  *store.Store
-	wa  *whatsapp.Client
+	cfg      *config.Config
+	db       *store.Store
+	wa       *whatsapp.Client
+	razorpay *payments.RazorpayClient
 }
+
+type ctxKey string
+
+const ctxAdminID ctxKey = "admin_id"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -44,15 +55,19 @@ func main() {
 	defer db.Close()
 
 	s := &server{
-		cfg: cfg,
-		db:  db,
-		wa:  whatsapp.NewClient(cfg.WhatsAppPhoneNumberID, cfg.WhatsAppAccessToken),
+		cfg:      cfg,
+		db:       db,
+		wa:       whatsapp.NewClient(cfg.WhatsAppPhoneNumberID, cfg.WhatsAppAccessToken),
+		razorpay: payments.NewRazorpayClient(cfg.RazorpayKeyID, cfg.RazorpayKeySecret),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/batches/open", withCORS(s.handleOpenBatches))
+	mux.HandleFunc("/api/payments/order", withCORS(s.handleCreatePaymentOrder))
 	mux.HandleFunc("/api/payments/razorpay/webhook", s.handleRazorpayWebhook)
-	mux.HandleFunc("/api/admin/batches/dispatch", s.requireAdmin(s.handleDispatch))
+	mux.HandleFunc("/api/admin/login", withCORS(s.handleAdminLogin))
+	mux.HandleFunc("/api/admin/batches/funded", withCORS(s.requireAdmin(s.handleFundedBatches)))
+	mux.HandleFunc("/api/admin/batches/dispatch", withCORS(s.requireAdmin(s.handleDispatch)))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 
 	srv := &http.Server{Addr: ":" + cfg.APIPort, Handler: mux}
@@ -71,7 +86,8 @@ func main() {
 func withCORS(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 		if r.Method == http.MethodOptions {
 			return
 		}
@@ -79,14 +95,20 @@ func withCORS(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// requireAdmin validates the Bearer token issued by /api/admin/login and
+// injects the authenticated admin's ID into the request context so
+// handlers can attribute actions (e.g. who dispatched a batch) to a real
+// account instead of a single shared secret.
 func (s *server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if s.cfg.AdminAPIToken == "" || token != s.cfg.AdminAPIToken {
+		claims, err := auth.ParseToken(s.cfg.AdminJWTSecret, token)
+		if err != nil {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		next(w, r)
+		ctx := context.WithValue(r.Context(), ctxAdminID, claims.AdminID)
+		next(w, r.WithContext(ctx))
 	}
 }
 
@@ -104,10 +126,64 @@ func (s *server) handleOpenBatches(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, batches)
 }
 
+type createOrderRequest struct {
+	BatchID string `json:"batch_id"`
+}
+
+type createOrderResponse struct {
+	OrderID  string `json:"order_id"`
+	Amount   int    `json:"amount"`
+	Currency string `json:"currency"`
+	KeyID    string `json:"key_id"`
+	BatchID  string `json:"batch_id"`
+}
+
+// handleCreatePaymentOrder creates a Razorpay order for a batch's total
+// cost so the dashboard can open Razorpay Checkout against a real order id.
+// The batch is only actually marked funded once the signed webhook below
+// confirms payment — this endpoint never touches funding_status itself.
+func (s *server) handleCreatePaymentOrder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req createOrderRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil || req.BatchID == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	batch, err := s.db.GetBatch(r.Context(), req.BatchID)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	if batch.FundingStatus != "open" && batch.FundingStatus != "funding" {
+		http.Error(w, "batch is not open for funding", http.StatusConflict)
+		return
+	}
+
+	order, err := s.razorpay.CreateOrder(r.Context(), batch.TotalCostINR*100, map[string]string{"batch_id": batch.ID})
+	if err != nil {
+		log.Printf("create razorpay order: %v", err)
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, createOrderResponse{
+		OrderID:  order.ID,
+		Amount:   order.Amount,
+		Currency: order.Currency,
+		KeyID:    s.cfg.RazorpayKeyID,
+		BatchID:  batch.ID,
+	})
+}
+
 // razorpayEvent models the subset of a Razorpay "payment.captured" webhook
 // event this handler needs. The batch being funded is looked up via the
-// `notes.batch_id` field, which the supporter dashboard must attach when
-// creating the Razorpay order/checkout session for a given batch.
+// `notes.batch_id` field, which handleCreatePaymentOrder attaches when
+// creating the order for a given batch.
 type razorpayEvent struct {
 	Event   string `json:"event"`
 	Payload struct {
@@ -170,6 +246,67 @@ func (s *server) handleRazorpayWebhook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+type adminLoginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type adminLoginResponse struct {
+	Token     string `json:"token"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+func (s *server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req adminLoginRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	admin, err := s.db.GetAdminByUsername(r.Context(), req.Username)
+	if err != nil {
+		// Same response whether the username doesn't exist or the
+		// password is wrong, so login can't be used to enumerate admins.
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if !auth.CheckPassword(admin.PasswordHash, req.Password) {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+
+	token, err := auth.CreateToken(s.cfg.AdminJWTSecret, admin.ID, admin.Username, adminTokenTTL)
+	if err != nil {
+		log.Printf("create admin token: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, adminLoginResponse{
+		Token:     token,
+		ExpiresAt: time.Now().Add(adminTokenTTL).Unix(),
+	})
+}
+
+func (s *server) handleFundedBatches(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	batches, err := s.db.FundedBatches(r.Context())
+	if err != nil {
+		log.Printf("funded batches: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, batches)
+}
+
 type dispatchRequest struct {
 	BatchID       string `json:"batch_id"`
 	DeliveryPoint string `json:"delivery_point"`
@@ -192,8 +329,14 @@ func (s *server) handleDispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	batch, err := s.db.DispatchBatch(r.Context(), req.BatchID, req.DeliveryPoint, req.ETAMinutes)
+	adminID, _ := r.Context().Value(ctxAdminID).(string)
+
+	batch, err := s.db.DispatchBatch(r.Context(), req.BatchID, req.DeliveryPoint, req.ETAMinutes, adminID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			http.Error(w, "batch not found or not in funded state", http.StatusConflict)
+			return
+		}
 		log.Printf("dispatch batch: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return

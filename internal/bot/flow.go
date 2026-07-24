@@ -12,19 +12,51 @@ import (
 	"time"
 
 	"github.com/nulllvoid/help/internal/hashutil"
-	"github.com/nulllvoid/help/internal/ratelimit"
+	"github.com/nulllvoid/help/internal/models"
 	"github.com/nulllvoid/help/internal/session"
-	"github.com/nulllvoid/help/internal/store"
 	"github.com/nulllvoid/help/internal/whatsapp"
 )
 
 const triggerKeyword = "hungry"
 
+// The interfaces below are the minimal slice of internal/store,
+// internal/session, internal/ratelimit and internal/whatsapp that Flow
+// needs. *store.Store, *session.Store, *ratelimit.Limiter and
+// *whatsapp.Client all satisfy them already (structural typing, no changes
+// needed there) — the interfaces exist purely so flow_test.go can supply
+// lightweight fakes instead of real Postgres/Redis/WhatsApp connections.
+
+type dataStore interface {
+	GetOrCreateUserByPhoneHash(ctx context.Context, phoneHash, phoneEncrypted string) (models.User, error)
+	TouchLastOrderTime(ctx context.Context, userID string, t time.Time) error
+	CreateOrder(ctx context.Context, userID, restaurantID, itemDetails string, priceINR int) (models.Order, error)
+	ActiveRestaurants(ctx context.Context) ([]models.Restaurant, error)
+	MenuItemsByRestaurant(ctx context.Context, restaurantID string) ([]models.MenuItem, error)
+	MenuItem(ctx context.Context, id string) (models.MenuItem, error)
+}
+
+type sessionStore interface {
+	Get(ctx context.Context, phoneHash string) (session.State, error)
+	Set(ctx context.Context, phoneHash string, st session.State) error
+	Clear(ctx context.Context, phoneHash string) error
+}
+
+type rateLimiter interface {
+	Allow(ctx context.Context, phoneHash string) (bool, time.Duration, error)
+	Record(ctx context.Context, phoneHash string) error
+}
+
+type waSender interface {
+	SendText(to, body string) error
+	SendInteractiveList(to, bodyText, buttonLabel, sectionTitle string, rows []whatsapp.ListRow) error
+	SendInteractiveButtons(to, bodyText string, buttons []whatsapp.Button) error
+}
+
 type Flow struct {
-	Store              *store.Store
-	Session            *session.Store
-	RateLimiter        *ratelimit.Limiter
-	WA                 *whatsapp.Client
+	Store              dataStore
+	Session            sessionStore
+	RateLimiter        rateLimiter
+	WA                 waSender
 	PhoneHashSalt      string
 	PhoneEncryptionKey []byte
 }

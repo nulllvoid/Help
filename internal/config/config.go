@@ -43,7 +43,8 @@ type Config struct {
 	WebhookPort string
 	APIPort     string
 
-	AdminAPIToken string
+	// Admin dashboard auth (per-admin accounts; see internal/auth)
+	AdminJWTSecret []byte
 }
 
 func getEnv(key, fallback string) string {
@@ -94,8 +95,6 @@ func Load() (*Config, error) {
 
 		WebhookPort: getEnv("WEBHOOK_PORT", "8080"),
 		APIPort:     getEnv("API_PORT", "8081"),
-
-		AdminAPIToken: os.Getenv("ADMIN_API_TOKEN"),
 	}
 
 	if cfg.PhoneHashSalt == "" {
@@ -114,6 +113,12 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("PHONE_ENCRYPTION_KEY must decode to exactly 32 bytes, got %d", len(key))
 	}
 	cfg.PhoneEncryptionKey = key
+
+	jwtSecret := os.Getenv("ADMIN_JWT_SECRET")
+	if jwtSecret == "" {
+		return nil, fmt.Errorf("ADMIN_JWT_SECRET must be set: random 32+ byte secret for signing admin session tokens")
+	}
+	cfg.AdminJWTSecret = []byte(jwtSecret)
 
 	return cfg, nil
 }

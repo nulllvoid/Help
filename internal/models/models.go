@@ -31,6 +31,13 @@ type User struct {
 	IsBlocked      bool      `json:"is_blocked" db:"is_blocked"`
 }
 
+type Admin struct {
+	ID           string    `json:"id" db:"id"`
+	Username     string    `json:"username" db:"username"`
+	PasswordHash string    `json:"-" db:"password_hash"`
+	CreatedAt    time.Time `json:"created_at" db:"created_at"`
+}
+
 type Restaurant struct {
 	ID     string `json:"id" db:"id"`
 	Name   string `json:"name" db:"name"`
