@@ -1,0 +1,8 @@
+.env
+*.log
+bin/
+tmp/
+node_modules/
+web/.next/
+web/out/
+.DS_Store
